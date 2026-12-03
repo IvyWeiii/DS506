@@ -1,0 +1,278 @@
+---
+title: "STATS 506 — Homework 6"
+author: "Zixuan Wei"
+date: "2026-12-03"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    code-fold: false
+execute:
+  echo: true
+params:
+  recompute: false
+---
+
+GitHub repository: [IvyWeiii/DS506](https://github.com/IvyWeiii/DS506)
+
+```{r}
+#| label: setup
+#| include: false
+library(methods)
+library(knitr)
+library(ggplot2)
+source("R/waldCI.R")
+source("R/bootstrapWaldCI.R")
+if (isTRUE(params$recompute)) source("R/recompute.R")
+small <- readRDS("results/small.rds")
+models <- readRDS("results/models.rds")
+```
+
+*Reproducibility:* Results below come from executed R scripts, not illustrative output. To avoid repeating the large-data fits whenever this document is formatted, the default render loads saved results. All analysis code is included below, except the instructor's data-generation script as requested. From the project folder, run `Rscript R/recompute.R` and then `quarto render HW6.qmd` to regenerate everything, or render with `quarto render HW6.qmd -P recompute:true`. Timings are hardware- and workload-dependent wall-clock measurements on this computer.
+
+# Problem 1: Rcpp — Sample Skewness
+
+## Implementations and numerical agreement
+
+Both implementations use central moments with denominator $n$, as specified, rather than a bias-adjusted skewness estimator. The C++ function makes one pass for the mean and a second pass for the two central moments. As permitted, both assume at least two finite observations and nonzero variance.
+
+```{r}
+#| echo: false
+#| results: asis
+cat("```r\n", paste(readLines("R/skewness.R"), collapse = "\n"), "\n```\n", sep = "")
+```
+
+The following is the executed comparison and benchmark code. Compilation, data generation, and warm-up calls are outside the timed expressions. Thirty repeated measurements are summarized by their median and interquartile range.
+
+```{r}
+#| echo: false
+#| results: asis
+lines <- readLines("R/run_small.R")
+cut <- which(lines == "set.seed(506)")[2]
+cat("```r\n", paste(lines[3:(cut - 1)], collapse = "\n"), "\n```\n", sep = "")
+```
+
+```{r}
+small$skew_check
+kable(small$skew_bench, digits = 4,
+      col.names = c("n", "Implementation", "Median (ms)", "Q1 (ms)", "Q3 (ms)"))
+speed <- reshape(small$skew_bench[c("n", "implementation", "median_ms")],
+                 idvar = "n", timevar = "implementation", direction = "wide")
+speed$speedup <- speed$median_ms.R / speed$median_ms.Cpp
+kable(speed[c("n", "speedup")], digits = 2, row.names = FALSE,
+      col.names = c("n", "R median / C++ median"))
+```
+
+`all.equal()` returns **`r small$skew_check$equal`**; small floating-point differences are expected because summation details differ. At lengths $10^3$, $10^5$, and $10^6$, the measured speedups are **`r paste(sprintf("%.2f×", speed$speedup), collapse = ", ")`**, respectively. The C++ loop avoids the intermediate squared/cubed vectors allocated in R and computes both moments in one pass. Function-call overhead matters more for short vectors; allocation and memory traffic matter more for large ones. The advantage is roughly an order of magnitude throughout, with a modest increase across these lengths. These measured ratios, rather than an assumption that C++ is always faster, describe the advantage here. The timing library reported reduced nanosecond precision to avoid timer overflow; I report millisecond summaries and do not interpret tiny timing differences.
+
+# Problem 2: A Bootstrap Wald Confidence Interval
+
+## Parent class and inheritance
+
+I reuse the HW5 S4 `waldCI` implementation through `source()`. Its full definition appears in the appendix. The subclass adds the original data, statistic function, number of replicates, compute method, and bootstrap draws as **new slots**; the inherited bounds and level remain ordinary S4 slots.
+
+```{r}
+#| eval: false
+source("R/waldCI.R")
+source("R/bootstrapWaldCI.R")
+```
+
+For an original estimate $\hat\theta$, I resample $n$ rows with replacement $B$ times and compute
+
+$$
+\widehat{SE}_{\mathrm{boot}}=\operatorname{sd}(\hat\theta_1^*,\ldots,\hat\theta_B^*),
+\qquad
+CI=\hat\theta\pm z_{(1+\mathrm{level})/2}\widehat{SE}_{\mathrm{boot}}.
+$$
+
+This is a **bootstrap-standard-error Wald interval**, centered at the original estimate; it is not a bootstrap percentile interval. Rows are treated as independent observations. The parallel implementation uses two PSOCK workers. Each replicate receives its own seed, so serial and parallel results agree exactly when started with the same seed, regardless of scheduling. Each new call consumes fresh seeds. Parallel statistics must be self-contained or use explicit package namespaces.
+
+Getters, containment, overlap, and numeric conversion are inherited. The level setter preserves the subclass and its draws. The parent setters for the mean, standard error, or endpoints deliberately return a plain `waldCI`, because such edits no longer represent the stored bootstrap calculation. `rebootstrap(x)` returns a **new** bootstrap object from its original data and settings; assign the return value to keep it.
+
+```{r}
+#| echo: false
+#| results: asis
+cat("```r\n", paste(readLines("R/bootstrapWaldCI.R"), collapse = "\n"), "\n```\n", sep = "")
+```
+
+## Required demonstrations
+
+These calls were executed in `R/run_small.R` in the order shown. Their saved returned objects are printed immediately below.
+
+```{r}
+#| eval: false
+set.seed(506)
+ci1 <- makeBootstrapCI(function(x) mean(x$y), ggplot2::diamonds, reps = 1000)
+ci1
+ci1_again <- rebootstrap(ci1)
+ci1_again
+ci2 <- makeBootstrapCI(dispCoef, mtcars, reps = 1000)
+ci2
+ci2_again <- rebootstrap(ci2)
+ci2_again
+```
+
+```{r}
+small$ci1
+small$ci1_again
+small$ci2
+small$ci2_again
+```
+
+The original statistic remains the center after rebootstrap; the standard error and endpoints change because the new bootstrap draws differ. For the regression, `dispCoef()` fits `mpg ~ cyl + disp + wt` on the supplied data, allowing the constructor to pass each resampled data frame.
+
+## Serial versus parallel performance
+
+I timed three complete calls per mode and dataset at 1,000 replicates. Worker creation, data transfer, and worker shutdown are **included** in the parallel elapsed time. The order alternates to reduce order effects; each serial/parallel pair uses the same seed and asserts identical replicate vectors.
+
+```{r}
+#| echo: false
+#| results: asis
+lines <- readLines("R/run_small.R")
+a <- grep("^# Repeat end-to-end", lines)
+b <- grep("^stopifnot\\(is\\(ci1", lines)
+cat("```r\n", paste(lines[a:(b - 1)], collapse = "\n"), "\n```\n", sep = "")
+```
+
+```{r}
+kable(small$bootstrap_times, digits = 3)
+boot_summary <- aggregate(elapsed_seconds ~ dataset + compute,
+                          small$bootstrap_times, median)
+kable(boot_summary, digits = 3,
+      col.names = c("Statistic", "Mode", "Median elapsed (seconds)"))
+boot_speed <- reshape(boot_summary, idvar = "dataset", timevar = "compute",
+                      direction = "wide")
+boot_speed$serial_over_parallel <- boot_speed$elapsed_seconds.serial /
+  boot_speed$elapsed_seconds.parallel
+kable(boot_speed[c("dataset", "serial_over_parallel")], digits = 2)
+```
+
+For **diamonds**, the median serial/parallel ratio is **`r sprintf("%.2f", boot_speed$serial_over_parallel[grepl("diamonds", boot_speed$dataset)])`**; for **mtcars**, it is **`r sprintf("%.2f", boot_speed$serial_over_parallel[grepl("mtcars", boot_speed$dataset)])`**. Ratios above one favor parallel execution. Resampling the 53,940-row diamonds dataset involves considerable copying, whereas fitting a regression to just 32 rows is a small task. Here, diamonds is slower in parallel, while the small mtcars speedup is close enough to one that timing noise could affect the ranking. Socket startup and communication can outweigh parallel gains, so parallel processing is not automatically faster. These end-to-end measurements apply to fresh workers for each call, not to a persistent cluster.
+
+## Validation
+
+```{r}
+stopifnot(is(small$ci1, "waldCI"), is(small$ci1, "bootstrapWaldCI"),
+          validObject(small$ci1),
+          isTRUE(all.equal(mean(small$ci1), mean(ggplot2::diamonds$y))),
+          isTRUE(all.equal(sterr(small$ci1), sd(small$ci1@draws))),
+          !identical(small$ci1@draws, small$ci1_again@draws))
+changed <- small$ci1
+level(changed) <- 0.90
+stopifnot(is(changed, "bootstrapWaldCI"), level(changed) == 0.90,
+          identical(changed@draws, small$ci1@draws))
+kable(data.frame(
+  Invalid_input = c("Vector-valued statistic", "Nonfinite statistic", "reps = 1",
+                    "level = 1", "One-row dataset"),
+  Message = small$invalid_messages))
+```
+
+# Problem 3: Large Data
+
+## (a) Country-specific models and timing
+
+I source the instructor's unchanged script to create **3,000,000 observations**. The generation script is supplied in the project but not printed here. For each country, each of the three predictors is centered and divided by its sample standard deviation **within that country**. The fitted model is
+
+$$
+\operatorname{logit}P(Y_{ij}=1\mid b_j)=\beta_0+\beta_1z_{\mathrm{GPA},i}
+ +\beta_2z_{\mathrm{forum},i}+\beta_3z_{\mathrm{quiz},i}+b_j,
+\quad b_j\sim N(0,\sigma_b^2),
+$$
+
+where $j$ denotes device type. All models use `lme4::glmer`, binomial/logit family, a device-type random intercept, the `bobyqa` optimizer, and the Laplace approximation (`nAGQ = 1`). I retain compact coefficients, standard errors, and diagnostics rather than all six large model objects.
+
+```{r}
+#| echo: false
+#| results: asis
+cat("```r\n", paste(readLines("R/models.R"), collapse = "\n"), "\n```\n", sep = "")
+```
+
+The following script executes both the serial and parallel analyses. The individual `system.time()` calls in `fit_country()` cover fitting and coefficient extraction. The overall timers additionally include within-country preparation; the parallel timer also includes worker startup, loading `lme4` on workers, transfer, scheduling, and shutdown. Data generation and plotting are outside both overall timers.
+
+```{r}
+#| echo: false
+#| results: asis
+cat("```r\n", paste(readLines("R/run_models.R"), collapse = "\n"), "\n```\n", sep = "")
+```
+
+```{r}
+country_table <- do.call(rbind, lapply(names(models$serial), function(country) {
+  m <- models$serial[[country]]
+  data.frame(country = country, n = m$n,
+             user_seconds = unname(m$time["user.self"]),
+             system_seconds = unname(m$time["sys.self"]),
+             elapsed_seconds = unname(m$time["elapsed"]),
+             forum_beta = unname(m$beta["forum_posts"]),
+             forum_SE = unname(m$se["forum_posts"]), singular = m$singular)
+}))
+kable(country_table, digits = 4)
+country_table$lower <- country_table$forum_beta - qnorm(0.975) * country_table$forum_SE
+country_table$upper <- country_table$forum_beta + qnorm(0.975) * country_table$forum_SE
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4.6
+#| fig-cap: "Forum-post coefficients with approximate 95% Wald confidence intervals, one model per country."
+ggplot(country_table, aes(x = forum_beta, y = reorder(country, forum_beta))) +
+  geom_vline(xintercept = 0, color = "grey65", linetype = "dashed") +
+  geom_segment(aes(x = lower, xend = upper, yend = reorder(country, forum_beta)),
+               linewidth = 0.7, color = "#236B8E") +
+  geom_point(size = 2.7, color = "#236B8E") +
+  labs(title = "Forum participation is positively associated with completion",
+       subtitle = "Predictors standardized separately within each country",
+       x = "Log-odds coefficient per within-country SD of forum posts", y = NULL) +
+  theme_minimal(base_size = 11)
+```
+
+The estimated forum-post coefficients are positive in all six countries. They describe an adjusted association per **one within-country standard deviation**, holding prior GPA and quiz attempts fixed and conditioning on the device random intercept; they are not causal effects or effects per single post. Smaller samples, particularly Lithuania and Nigeria, produce wider intervals. With only four device categories, estimation of the random-effect variance warrants caution even when numerical convergence succeeds.
+
+```{r}
+diagnostics <- do.call(rbind, lapply(names(models$serial), function(country) {
+  m <- models$serial[[country]]
+  data.frame(country,
+             optimizer_code = m$convergence$opt,
+             messages = paste(c(m$convergence$lme4$messages, m$warnings), collapse = "; "))
+}))
+kable(diagnostics)
+```
+
+## (b) Reduce elapsed time without changing the model
+
+The six fits are independent. I distribute **whole countries** to two socket workers with `parLapplyLB()`, sending the largest countries first to reduce idle time. I keep the same `glmer()` call, optimizer, approximation, data, and standardization as in part (a). Two workers limit peak memory on this 8 GB machine. This is a practical acceleration strategy, not a claim of a globally optimal worker count.
+
+```{r}
+total_times <- data.frame(
+  method = c("Serial", "Two PSOCK workers"),
+  elapsed_seconds = c(unname(models$serial_total["elapsed"]),
+                      unname(models$parallel_total["elapsed"])))
+kable(total_times, digits = 3)
+model_speedup <- total_times$elapsed_seconds[1] / total_times$elapsed_seconds[2]
+kable(models$comparison, digits = 10)
+stopifnot(all(models$comparison$coefficients_match))
+```
+
+The measured total elapsed time changes from **`r sprintf("%.3f", total_times$elapsed_seconds[1])` seconds** to **`r sprintf("%.3f", total_times$elapsed_seconds[2])` seconds**, a **`r sprintf("%.2f", model_speedup)`×** speedup. The equality checks compare all fixed-effect coefficients at tolerance $10^{-7}$; the table also reports maximum standard-error differences and absolute log-likelihood differences. Worker CPU usage is not included in the main process's user/system components, so **elapsed time** is the appropriate comparison. Speedup is limited by startup/transfer costs and by the largest country, which remains a single fit.
+
+# Appendix: Parent `waldCI` Code
+
+This file is sourced, rather than redefining the class inside the bootstrap constructor. It is printed to keep the required code visible in the output.
+
+```{r}
+#| echo: false
+#| results: asis
+cat("```r\n", paste(readLines("R/waldCI.R"), collapse = "\n"), "\n```\n", sep = "")
+```
+
+# Sources and AI Assistance
+
+- [Homework 6](https://phuongov.github.io/stats506-f26/Homework%206/hw6.html): problem specifications and instructor-provided data-generation script. The parent `waldCI` implementation is reused from my HW5 project, whose AI assistance was disclosed.
+- R package documentation for `Rcpp::cppFunction`, `microbenchmark::microbenchmark`, `parallel::makePSOCKcluster`, `parallel::parLapply`, and `parallel::parLapplyLB`: compilation, repeated timing, and socket-worker execution.
+- [lme4 documentation](https://lme4.github.io/lme4/reference/glmer.html): logistic mixed-effects fitting, random-intercept syntax, and `nAGQ`; local `glmerControl` documentation for optimizer settings.
+- OpenAI, [ChatGPT / Codex](https://chatgpt.com/), accessed December 3, 2026: generated substantial R/C++ code and explanatory text, adapted the S4 class, implemented and tested bootstrap execution, ran performance comparisons and mixed-effects models.
+
+# Computational Environment
+
+```{r}
+models$session
+```
